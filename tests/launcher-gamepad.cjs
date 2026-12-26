@@ -16,6 +16,9 @@ async function test() {
     const config = path.join(dir, 'launcher.json');
     for (let i = 0; i < 100 && !fs.existsSync(config); i++)
       await new Promise(resolve => setTimeout(resolve, 100));
+    // Opening the Mii editor must not start a background resource download.
+    await page.route('**/api/mii/composer/download', route =>
+      route.fulfill({json:{ok:false, error:'Offline test'}}));
     await page.goto(JSON.parse(fs.readFileSync(config)).url);
     const hints = page.locator('#pad-hints');
     assert(await hints.isVisible());
@@ -34,6 +37,78 @@ async function test() {
       pad.axes = [0,0];
       await frame();
     }, key);
+    await page.route('**/api/gamebanana', route => {
+      const {action} = route.request().postDataJSON();
+      const data = action === 'browse'
+        ? {items:[{id:11, name:'Paint', category:'Mario', author:'Test'}], count:1, pages:1}
+        : action === 'files' ? {files:[]} : [];
+      return route.fulfill({json:{ok:true, data}});
+    });
+    await page.evaluate(() => document.querySelector('#browse-gamebanana').click());
+    await page.click('.gb-tile');
+    await press(1);
+    const backToResults = await page.locator('#gamebanana[open] .gb-tile:focus').count();
+    if (backToResults) await press(1);
+    assert(!await page.locator('#gamebanana').isVisible());
+
+    const viewport = page.viewportSize();
+    for (const width of [400, 820]) {
+      await page.setViewportSize({width, height:800});
+      await page.locator('.nav [data-tab]:visible').last().focus();
+      await press(13);
+      assert(await page.locator('main :focus').count(), 'Down enters main at ' + width);
+    }
+    await page.setViewportSize(viewport);
+
+    // A harmless dialog counts actions without accepting a real confirmation.
+    const counts = await page.evaluate(async () => {
+      const dialog = document.createElement('dialog');
+      const button = document.createElement('button');
+      dialog.append(button);
+      document.body.append(dialog);
+      dialog.showModal();
+      let clicks = 0, cancels = 0;
+      button.onclick = () => clicks++;
+      dialog.oncancel = event => { event.preventDefault(); cancels++; };
+      const other = {...pad, index:1, buttons:[]};
+      navigator.getGamepads = () => [pad, other];
+      const frame = async (keys = [], second = []) => {
+        for (const [device, pressed] of [[pad, keys], [other, second]]) {
+          device.buttons = [];
+          for (const i of pressed) device.buttons[i] = {pressed:true};
+        }
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      };
+      await frame();
+      await frame([1]);
+      await frame([1,0]);
+      await frame([1]);
+      await frame();
+      const chord = {clicks, cancels};
+      clicks = 0;
+      await frame([13]);
+      await frame([13], [0]);
+      await frame([], [0]);
+      await frame();
+      const overlap = clicks;
+      clicks = 0;
+      for (const [target, type] of [[window,'blur'], [document,'visibilitychange']]) {
+        target.dispatchEvent(new Event(type));
+        await frame([0]);
+        await frame();
+      }
+      const resumed = clicks;
+      await frame([0]);
+      await frame();
+      dialog.close();
+      dialog.remove();
+      navigator.getGamepads = () => [pad];
+      return {chord, overlap, resumed, fresh:clicks - resumed};
+    });
+    assert.deepEqual({backToResults, ...counts}, {
+      backToResults:1, chord:{clicks:1, cancels:1}, overlap:0, resumed:0, fresh:1
+    });
+
     await page.click('[data-tab=install]');
     await press(5);
     await page.locator('#flow-step-1[aria-current=step]').waitFor();
@@ -167,7 +242,11 @@ async function test() {
     await save(() => layout.selectOption('auto'));
     await checkLabels('A B LB RB LT RT');
   } finally {
-    launcher.kill();
+    if (launcher.exitCode === null && launcher.signalCode === null) {
+      const exited = require('node:events').once(launcher, 'exit');
+      launcher.kill();
+      await exited;
+    }
     await browser?.close();
     fs.rmSync(dir, {recursive:true, force:true, maxRetries:3});
   }

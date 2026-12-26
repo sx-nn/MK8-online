@@ -804,6 +804,10 @@
     }
     if (key === 'b') {
       if (dialog) {
+        // Let GameBanana consume Escape when returning from details.
+        if (dialog.id === 'gamebanana' && !dialog.dispatchEvent(
+          new KeyboardEvent('keydown', {key:'Escape', cancelable:true})
+        )) return;
         if (dialog.requestClose) dialog.requestClose();
         else if (dialog.dispatchEvent(new Event('cancel', {cancelable: true}))) dialog.close();
       } else focus(home);
@@ -824,22 +828,24 @@
     }
     const sidebar = current.closest('.nav');
     const vertical = key === 'up' || key === 'down';
-    if (sidebar && key === 'right' && getComputedStyle(sidebar).flexDirection === 'column') {
+    const column = sidebar && getComputedStyle(sidebar).flexDirection === 'column';
+    if (column && key === 'right') {
       focus(items.find(el => el.closest('main')));
       return;
     }
-    const candidates = vertical && sidebar ? items.filter(el => sidebar.contains(el)) : items;
+    const candidates = vertical && column ? items.filter(el => sidebar.contains(el)) : items;
     focus(neighbor(candidates, current, key));
   }
 
-  function action(pad) {
+  function actions(pad) {
+    const keys = new Set();
     const pressed = i => pad.buttons[i]?.pressed;
     for (const [i, key] of [[0,'a'], [1,'b'], [4,'lb'], [5,'rb'], [6,'lt'], [7,'rt'], [12,'up'], [13,'down'], [14,'left'], [15,'right']])
-      if (pressed(i)) return key;
+      if (pressed(i)) keys.add(key);
     const [x, y] = pad.axes;
-    if (Math.abs(x) > .55 && Math.abs(x) >= Math.abs(y)) return x < 0 ? 'left' : 'right';
-    if (Math.abs(y) > .55) return y < 0 ? 'up' : 'down';
-    return '';
+    if (Math.abs(x) > .55 && Math.abs(x) >= Math.abs(y)) keys.add(x < 0 ? 'left' : 'right');
+    else if (Math.abs(y) > .55) keys.add(y < 0 ? 'up' : 'down');
+    return keys;
   }
 
   // Standard Gamepad buttons 0 and 1 are south and east on every layout.
@@ -864,7 +870,15 @@
     for (const icon of icons) icon.textContent = labels[icon.dataset.hint];
   }
 
-  let previous = null, repeatAt = 0;
+  const held = new Map();
+  let repeat = null;
+  function suspend() {
+    held.clear();
+    repeat = null;
+    reset();
+  }
+  window.addEventListener('blur', suspend);
+  document.addEventListener('visibilitychange', suspend);
   const enabled = document.getElementById('launcher-navigation');
   const layout = document.getElementById('launcher-indicators');
   let saved = {enabled: hints.dataset.enabled !== 'false', layout: hints.dataset.layout};
@@ -874,10 +888,7 @@
     hints.hidden = !enabled.checked;
     layout.disabled = !enabled.checked;
     activeId = null;
-    if (!enabled.checked) {
-      reset();
-      previous = null;
-    }
+    if (!enabled.checked) suspend();
   }
   function restore() {
     enabled.checked = saved.enabled;
@@ -904,26 +915,39 @@
     requestAnimationFrame(poll);
     if (!enabled.checked) return;
     const pads = Array.from(navigator.getGamepads?.() ?? []).filter(p => p?.connected && p.mapping === 'standard');
-    let key = '';
-    let active = pads.find(pad => pad.index === activeIndex) || pads[0];
-    for (const pad of pads) {
-      key = action(pad);
-      if (key) { active = pad; break; }
-    }
-    showController(active || {index: -1, id: ''});
     const dialog = document.querySelector('dialog[open]');
     const blocked = !pads.length || gamePid || launchPending || dialog?.id === 'binding-dialog';
-    if (blocked || !document.hasFocus()) {
-      if (previous !== null) reset();
-      previous = null;
+    if (blocked || document.hidden || !document.hasFocus()) {
+      if (held.size) suspend();
+      showController(pads.find(p => p.index === activeIndex) || pads[0] || {index:-1, id:''});
       return;
     }
-    // Require neutral input after connecting, returning from gameplay or binding.
-    if (!key) { previous = ''; return; }
-    if (previous === null) return;
-    if (key === previous && (now < repeatAt || ['a','b','lb','rb','lt','rt'].includes(key))) return;
-    repeatAt = now + (key === previous ? 120 : 420);
-    previous = key;
+    for (const index of held.keys()) {
+      if (!pads.some(p => p.index === index)) held.delete(index);
+    }
+
+    // Sample every button even when another controller wins this frame.
+    let active, key, fresh;
+    for (const pad of pads) {
+      const keys = actions(pad);
+      const last = held.get(pad.index);
+      const ready = last?.id === pad.id && last.ready;
+      held.set(pad.index, {id:pad.id, keys, ready:ready || !keys.size});
+      if (!active && ready && keys.size) {
+        active = pad;
+        key = keys.values().next().value;
+        fresh = !last.keys.has(key);
+      }
+    }
+    showController(active || pads.find(p => p.index === activeIndex) || pads[0]);
+    if (!key) { repeat = null; return; }
+    if (fresh) {
+      repeat = ['up','down','left','right'].includes(key)
+        ? {index:active.index, key, at:now + 420} : null;
+    } else {
+      if (repeat?.index !== active.index || repeat.key !== key || now < repeat.at) return;
+      repeat.at = now + 120;
+    }
     navigate(key, dialog);
   }
   requestAnimationFrame(poll);
